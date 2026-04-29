@@ -39,6 +39,7 @@ pub async fn request_logging(request: Request<Body>, next: Next) -> Response<Bod
     if let Ok(header_val) = request_id.parse() {
         response.headers_mut().insert(REQUEST_ID_HEADER, header_val);
     }
+    crate::fly_sticky::insert_machine_headers(response.headers_mut());
 
     response
 }

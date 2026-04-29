@@ -13,10 +13,12 @@ use openfang_api::routes::{self, AppState};
 use openfang_api::ws;
 use openfang_kernel::OpenFangKernel;
 use openfang_types::config::{DefaultModelConfig, KernelConfig};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
+
+static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Test infrastructure
@@ -299,6 +301,43 @@ async fn test_spawn_list_kill_agent() {
     let agents: Vec<serde_json::Value> = resp.json().await.unwrap();
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0]["name"], "assistant");
+}
+
+#[tokio::test]
+async fn test_sticky_routing_headers_when_enabled() {
+    let _guard = ENV_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("env lock poisoned");
+    std::env::set_var("OPENFANG_STICKY_ROUTING", "fly");
+    std::env::set_var("FLY_MACHINE_ID", "machine-test-123");
+
+    let server = start_test_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/api/agents", server.base_url))
+        .json(&serde_json::json!({"manifest_toml": TEST_MANIFEST}))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 201);
+    assert_eq!(
+        resp.headers()
+            .get("x-openfang-machine-id")
+            .and_then(|value| value.to_str().ok()),
+        Some("machine-test-123")
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-openfang-agent-owner-machine")
+            .and_then(|value| value.to_str().ok()),
+        Some("machine-test-123")
+    );
+
+    std::env::remove_var("OPENFANG_STICKY_ROUTING");
+    std::env::remove_var("FLY_MACHINE_ID");
 }
 
 #[tokio::test]
