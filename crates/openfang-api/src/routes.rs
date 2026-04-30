@@ -172,6 +172,10 @@ pub async fn spawn_agent(
 
 /// GET /api/agents — List all agents.
 pub async fn list_agents(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Err(e) = state.kernel.hydrate_all_agents_from_store() {
+        tracing::warn!("Failed to hydrate persisted agents before list: {e}");
+    }
+
     // Snapshot catalog once for enrichment
     let catalog = state.kernel.model_catalog.read().ok();
     let dm = &state.kernel.config.default_model;
@@ -353,12 +357,21 @@ pub async fn send_message(
         );
     }
 
-    // Check agent exists before processing
-    if state.kernel.registry.get(agent_id).is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Agent not found"})),
-        );
+    match state.kernel.get_agent_entry(agent_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Agent not found"})),
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Agent hydration failed for {id}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Agent hydration failed"})),
+            );
+        }
     }
 
     // Resolve file attachments into image content blocks.
@@ -464,12 +477,19 @@ pub async fn get_agent_session(
         .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "TRUE" | "True"))
         .unwrap_or(false);
 
-    let entry = match state.kernel.registry.get(agent_id) {
-        Some(e) => e,
-        None => {
+    let entry = match state.kernel.get_agent_entry(agent_id) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "Agent not found"})),
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Agent hydration failed for {id}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Agent hydration failed"})),
             );
         }
     };
@@ -703,12 +723,19 @@ pub async fn restart_agent(
     };
 
     // Check agent exists
-    let entry = match state.kernel.registry.get(agent_id) {
-        Some(e) => e,
-        None => {
+    let entry = match state.kernel.get_agent_entry(agent_id) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "Agent not found"})),
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Agent hydration failed for {id}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Agent hydration failed"})),
             );
         }
     };
@@ -1380,12 +1407,19 @@ pub async fn get_agent(
         }
     };
 
-    let entry = match state.kernel.registry.get(agent_id) {
-        Some(e) => e,
-        None => {
+    let entry = match state.kernel.get_agent_entry(agent_id) {
+        Ok(Some(e)) => e,
+        Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "Agent not found"})),
+            );
+        }
+        Err(e) => {
+            tracing::warn!("Agent hydration failed for {id}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Agent hydration failed"})),
             );
         }
     };
@@ -1455,12 +1489,23 @@ pub async fn send_message_stream(
         }
     };
 
-    if state.kernel.registry.get(agent_id).is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Agent not found"})),
-        )
-            .into_response();
+    match state.kernel.get_agent_entry(agent_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Agent not found"})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::warn!("Agent hydration failed for {id}: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "Agent hydration failed"})),
+            )
+                .into_response();
+        }
     }
 
     let kernel_handle: Arc<dyn KernelHandle> = state.kernel.clone() as Arc<dyn KernelHandle>;
@@ -8030,7 +8075,9 @@ fn build_skill_config_snapshot(
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let source: &std::collections::HashMap<String, std::collections::HashMap<String, String>> =
-            override_guard.as_ref().unwrap_or(&state.kernel.config.skills);
+            override_guard
+                .as_ref()
+                .unwrap_or(&state.kernel.config.skills);
         source.get(skill_name).cloned().unwrap_or_default()
     };
 
@@ -8392,7 +8439,9 @@ fn remove_skill_config_var(
 
     let mut remove_skill = false;
     if let Some(skills_table) = root.get_mut("skills").and_then(|v| v.as_table_mut()) {
-        if let Some(skill_section) = skills_table.get_mut(skill_name).and_then(|v| v.as_table_mut())
+        if let Some(skill_section) = skills_table
+            .get_mut(skill_name)
+            .and_then(|v| v.as_table_mut())
         {
             skill_section.remove(var_name);
             if skill_section.is_empty() {
@@ -9019,9 +9068,8 @@ pub async fn create_schedule(
     }
     if let Some(arr) = delivery_targets_raw.as_array() {
         for (idx, t) in arr.iter().enumerate() {
-            if let Err(e) = serde_json::from_value::<
-                openfang_types::scheduler::CronDeliveryTarget,
-            >(t.clone())
+            if let Err(e) =
+                serde_json::from_value::<openfang_types::scheduler::CronDeliveryTarget>(t.clone())
             {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -9152,9 +9200,8 @@ pub async fn update_schedule(
         let mut parsed: Vec<openfang_types::scheduler::CronDeliveryTarget> =
             Vec::with_capacity(arr.len());
         for (idx, t) in arr.iter().enumerate() {
-            match serde_json::from_value::<openfang_types::scheduler::CronDeliveryTarget>(
-                t.clone(),
-            ) {
+            match serde_json::from_value::<openfang_types::scheduler::CronDeliveryTarget>(t.clone())
+            {
                 Ok(dt) => parsed.push(dt),
                 Err(e) => {
                     return (
