@@ -1,0 +1,22 @@
+fuse:
+  dir: "/litefs"
+
+data:
+  dir: "/var/lib/litefs"
+
+proxy:
+  addr: ":4200"
+  target: "localhost:4201"
+  db: "openfang.db"
+
+lease:
+  type: "consul"
+  candidate: ${FLY_REGION == PRIMARY_REGION}
+  promote: true
+  advertise-url: "http://${FLY_ALLOC_ID}.vm.${FLY_APP_NAME}.internal:20202"
+  consul:
+    url: "${FLY_CONSUL_URL}"
+    key: "${FLY_APP_NAME}/openfang-litefs-primary"
+
+exec:
+  - cmd: "/usr/local/bin/openfang-start"

@@ -15,9 +15,13 @@ ENV CARGO_PROFILE_RELEASE_LTO=${LTO} \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CODEGEN_UNITS}
 RUN cargo build --release --bin openfang
 
+FROM flyio/litefs:0.5 AS litefs
+
 FROM rust:1-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    fuse3 \
+    sqlite3 \
     python3 \
     python3-pip \
     python3-venv \
@@ -27,8 +31,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /build/target/release/openfang /usr/local/bin/
 COPY --from=builder /build/agents /opt/openfang/agents
+COPY --from=litefs /usr/local/bin/litefs /usr/local/bin/litefs
+COPY deploy/litefs.yml /etc/litefs.yml
+COPY deploy/openfang-entrypoint.sh /usr/local/bin/openfang-entrypoint
+COPY deploy/openfang-start.sh /usr/local/bin/openfang-start
+RUN chmod +x /usr/local/bin/openfang-entrypoint /usr/local/bin/openfang-start
 EXPOSE 4200
 VOLUME /data
 ENV OPENFANG_HOME=/data
-ENTRYPOINT ["openfang"]
+ENTRYPOINT ["openfang-entrypoint"]
 CMD ["start"]

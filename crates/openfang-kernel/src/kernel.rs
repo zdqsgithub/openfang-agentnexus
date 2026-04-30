@@ -1378,6 +1378,149 @@ impl OpenFangKernel {
         self.spawn_agent_with_parent(manifest, None, None)
     }
 
+    /// Return an agent entry, hydrating it from persistent storage when this
+    /// process has not seen the agent yet.
+    pub fn get_agent_entry(&self, agent_id: AgentId) -> KernelResult<Option<AgentEntry>> {
+        if let Some(entry) = self.registry.get(agent_id) {
+            return Ok(Some(entry));
+        }
+        self.hydrate_agent_from_store(agent_id)
+    }
+
+    /// Return an agent entry by name, hydrating from persistent storage when
+    /// another runtime instance created it after this process booted.
+    pub fn find_agent_entry_by_name(&self, name: &str) -> KernelResult<Option<AgentEntry>> {
+        if let Some(entry) = self.registry.find_by_name(name) {
+            return Ok(Some(entry));
+        }
+
+        let agents = self
+            .memory
+            .load_all_agents()
+            .map_err(KernelError::OpenFang)?;
+        for entry in agents {
+            if entry.name == name {
+                return self.register_hydrated_agent(entry).map(Some);
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Hydrate all persisted agents missing from this process's local registry.
+    pub fn hydrate_all_agents_from_store(&self) -> KernelResult<usize> {
+        let agents = self
+            .memory
+            .load_all_agents()
+            .map_err(KernelError::OpenFang)?;
+        let mut hydrated = 0;
+
+        for entry in agents {
+            if self.registry.get(entry.id).is_none() {
+                self.register_hydrated_agent(entry)?;
+                hydrated += 1;
+            }
+        }
+
+        Ok(hydrated)
+    }
+
+    fn hydrate_agent_from_store(&self, agent_id: AgentId) -> KernelResult<Option<AgentEntry>> {
+        match self
+            .memory
+            .load_agent(agent_id)
+            .map_err(KernelError::OpenFang)?
+        {
+            Some(entry) => self.register_hydrated_agent(entry).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn register_hydrated_agent(&self, mut entry: AgentEntry) -> KernelResult<AgentEntry> {
+        if let Some(existing) = self.registry.get(entry.id) {
+            return Ok(existing);
+        }
+
+        entry.state = AgentState::Running;
+        entry.last_active = chrono::Utc::now();
+
+        if entry.manifest.exec_policy.is_none() {
+            entry.manifest.exec_policy = Some(self.config.exec_policy.clone());
+        }
+
+        apply_budget_defaults(&self.config.budget, &mut entry.manifest.resources);
+
+        {
+            let dm = &self.config.default_model;
+            let is_default_provider = entry.manifest.model.provider.is_empty()
+                || entry.manifest.model.provider == "default";
+            let is_default_model =
+                entry.manifest.model.model.is_empty() || entry.manifest.model.model == "default";
+            let is_auto_spawned = entry.name == "assistant"
+                && entry.manifest.description == "General-purpose assistant";
+            if is_default_provider && is_default_model || is_auto_spawned {
+                if !dm.provider.is_empty() {
+                    entry.manifest.model.provider = dm.provider.clone();
+                }
+                if !dm.model.is_empty() {
+                    entry.manifest.model.model = dm.model.clone();
+                }
+                if !dm.api_key_env.is_empty() {
+                    entry.manifest.model.api_key_env = Some(dm.api_key_env.clone());
+                }
+                if dm.base_url.is_some() {
+                    entry.manifest.model.base_url.clone_from(&dm.base_url);
+                }
+            }
+        }
+
+        let workspace_dir = entry
+            .manifest
+            .workspace
+            .clone()
+            .unwrap_or_else(|| self.config.effective_workspaces_dir().join(&entry.name));
+        ensure_workspace(&workspace_dir)?;
+        if entry.manifest.generate_identity_files {
+            generate_identity_files(&workspace_dir, &entry.manifest);
+        }
+        entry.manifest.workspace = Some(workspace_dir);
+
+        if self
+            .memory
+            .get_session(entry.session_id)
+            .map_err(KernelError::OpenFang)?
+            .is_none()
+        {
+            let session = self
+                .memory
+                .create_session(entry.id)
+                .map_err(KernelError::OpenFang)?;
+            entry.session_id = session.id;
+        }
+
+        let caps = manifest_to_capabilities(&entry.manifest);
+        self.capabilities.grant(entry.id, caps);
+        self.scheduler
+            .register(entry.id, entry.manifest.resources.clone());
+
+        match self.registry.register(entry.clone()) {
+            Ok(()) => {
+                debug!(agent = %entry.name, id = %entry.id, "Hydrated agent from persistent storage");
+                Ok(entry)
+            }
+            Err(OpenFangError::AgentAlreadyExists(_)) => {
+                if let Some(existing) = self.registry.get(entry.id) {
+                    Ok(existing)
+                } else {
+                    Err(KernelError::OpenFang(OpenFangError::AgentAlreadyExists(
+                        entry.name,
+                    )))
+                }
+            }
+            Err(e) => Err(KernelError::OpenFang(e)),
+        }
+    }
+
     /// Spawn a new agent with an optional parent for lineage tracking.
     /// If fixed_id is provided, use it instead of generating a new UUID.
     pub fn spawn_agent_with_parent(
@@ -1676,14 +1819,14 @@ impl OpenFangKernel {
             .clone();
         let _guard = lock.lock().await;
 
-        // Enforce quota before running the agent loop
+        let entry = self.get_agent_entry(agent_id)?.ok_or_else(|| {
+            KernelError::OpenFang(OpenFangError::AgentNotFound(agent_id.to_string()))
+        })?;
+
+        // Enforce quota after hydration so non-owner instances use the same limits.
         self.scheduler
             .check_quota(agent_id)
             .map_err(KernelError::OpenFang)?;
-
-        let entry = self.registry.get(agent_id).ok_or_else(|| {
-            KernelError::OpenFang(OpenFangError::AgentNotFound(agent_id.to_string()))
-        })?;
 
         // Dispatch based on module type
         let result = if entry.manifest.module.starts_with("wasm:") {
@@ -1763,14 +1906,14 @@ impl OpenFangKernel {
         tokio::sync::mpsc::Receiver<StreamEvent>,
         tokio::task::JoinHandle<KernelResult<AgentLoopResult>>,
     )> {
-        // Enforce quota before spawning the streaming task
+        let entry = self.get_agent_entry(agent_id)?.ok_or_else(|| {
+            KernelError::OpenFang(OpenFangError::AgentNotFound(agent_id.to_string()))
+        })?;
+
+        // Enforce quota after hydration so non-owner instances use the same limits.
         self.scheduler
             .check_quota(agent_id)
             .map_err(KernelError::OpenFang)?;
-
-        let entry = self.registry.get(agent_id).ok_or_else(|| {
-            KernelError::OpenFang(OpenFangError::AgentNotFound(agent_id.to_string()))
-        })?;
 
         let is_wasm = entry.manifest.module.starts_with("wasm:");
         let is_python = entry.manifest.module.starts_with("python:");
@@ -3404,6 +3547,7 @@ impl OpenFangKernel {
 
     /// Kill an agent.
     pub fn kill_agent(&self, agent_id: AgentId) -> KernelResult<()> {
+        let _ = self.get_agent_entry(agent_id)?;
         let entry = self
             .registry
             .remove(agent_id)
@@ -6383,11 +6527,7 @@ struct KernelCronBridge {
 
 #[async_trait]
 impl openfang_channels::bridge::ChannelBridgeHandle for KernelCronBridge {
-    async fn send_message(
-        &self,
-        _agent_id: AgentId,
-        _message: &str,
-    ) -> Result<String, String> {
+    async fn send_message(&self, _agent_id: AgentId, _message: &str) -> Result<String, String> {
         Err("KernelCronBridge only supports send_channel_message".to_string())
     }
 
@@ -7691,5 +7831,65 @@ mod tests {
         assert_eq!(marker, Some(serde_json::Value::Bool(true)));
 
         kernel.shutdown();
+    }
+
+    #[test]
+    fn test_shared_state_hydrates_agent_spawned_after_peer_boot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("shared-openfang.db");
+        let shared_workspace_root = tmp.path().join("shared-workspaces");
+
+        let config_a = KernelConfig {
+            home_dir: tmp.path().join("node-a"),
+            data_dir: tmp.path().join("node-a").join("data"),
+            workspaces_dir: Some(shared_workspace_root.clone()),
+            memory: openfang_types::config::MemoryConfig {
+                sqlite_path: Some(db_path.clone()),
+                ..Default::default()
+            },
+            ..KernelConfig::default()
+        };
+        let config_b = KernelConfig {
+            home_dir: tmp.path().join("node-b"),
+            data_dir: tmp.path().join("node-b").join("data"),
+            workspaces_dir: Some(shared_workspace_root),
+            memory: openfang_types::config::MemoryConfig {
+                sqlite_path: Some(db_path),
+                ..Default::default()
+            },
+            ..KernelConfig::default()
+        };
+
+        let kernel_a = OpenFangKernel::boot_with_config(config_a).expect("node A boots");
+        let kernel_b = OpenFangKernel::boot_with_config(config_b).expect("node B boots");
+
+        let mut manifest = test_manifest("shared-agent", "shared state regression", vec![]);
+        manifest.capabilities.tools = vec!["file_read".to_string()];
+
+        let agent_id = kernel_a
+            .spawn_agent(manifest)
+            .expect("node A spawns shared agent");
+
+        assert!(
+            kernel_b.registry.get(agent_id).is_none(),
+            "node B must start the assertion without a local registry entry"
+        );
+
+        let hydrated_by_id = kernel_b
+            .get_agent_entry(agent_id)
+            .expect("node B checks shared store")
+            .expect("node B hydrates by ID");
+        assert_eq!(hydrated_by_id.name, "shared-agent");
+        assert!(kernel_b.registry.get(agent_id).is_some());
+        assert!(!kernel_b.capabilities.list(agent_id).is_empty());
+
+        let hydrated_by_name = kernel_b
+            .find_agent_entry_by_name("shared-agent")
+            .expect("node B checks shared store by name")
+            .expect("node B hydrates by name");
+        assert_eq!(hydrated_by_name.id, agent_id);
+
+        kernel_a.shutdown();
+        kernel_b.shutdown();
     }
 }

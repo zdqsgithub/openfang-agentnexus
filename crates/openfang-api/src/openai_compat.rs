@@ -162,20 +162,20 @@ struct ModelListResponse {
 fn resolve_agent(state: &AppState, model: &str) -> Option<(AgentId, String)> {
     // 1. "openfang:<name>" → find agent by name
     if let Some(name) = model.strip_prefix("openfang:") {
-        if let Some(entry) = state.kernel.registry.find_by_name(name) {
+        if let Ok(Some(entry)) = state.kernel.find_agent_entry_by_name(name) {
             return Some((entry.id, entry.name.clone()));
         }
     }
 
     // 2. Valid UUID → find agent by ID
     if let Ok(id) = model.parse::<AgentId>() {
-        if let Some(entry) = state.kernel.registry.get(id) {
+        if let Ok(Some(entry)) = state.kernel.get_agent_entry(id) {
             return Some((entry.id, entry.name.clone()));
         }
     }
 
     // 3. Plain string → try as agent name
-    if let Some(entry) = state.kernel.registry.find_by_name(model) {
+    if let Ok(Some(entry)) = state.kernel.find_agent_entry_by_name(model) {
         return Some((entry.id, entry.name.clone()));
     }
 

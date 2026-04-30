@@ -7,12 +7,14 @@
 //!
 //! Run: cargo test -p openfang-api --test api_integration_test -- --nocapture
 
+use axum::response::IntoResponse;
 use axum::Router;
 use openfang_api::middleware;
 use openfang_api::routes::{self, AppState};
 use openfang_api::ws;
 use openfang_kernel::OpenFangKernel;
-use openfang_types::config::{DefaultModelConfig, KernelConfig};
+use openfang_types::config::{DefaultModelConfig, KernelConfig, MemoryConfig};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tower_http::cors::CorsLayer;
@@ -162,6 +164,46 @@ async fn start_test_server_with_provider(
     }
 }
 
+fn app_state_for_kernel(kernel: OpenFangKernel) -> Arc<AppState> {
+    let kernel = Arc::new(kernel);
+    kernel.set_self_handle();
+
+    Arc::new(AppState {
+        kernel,
+        started_at: Instant::now(),
+        peer_registry: None,
+        bridge_manager: tokio::sync::Mutex::new(None),
+        channels_config: tokio::sync::RwLock::new(Default::default()),
+        shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        clawhub_cache: dashmap::DashMap::new(),
+        provider_probe_cache: openfang_runtime::provider_health::ProbeCache::new(),
+        budget_config: Arc::new(tokio::sync::RwLock::new(Default::default())),
+    })
+}
+
+fn shared_state_config(
+    home_dir: PathBuf,
+    db_path: PathBuf,
+    workspace_root: PathBuf,
+) -> KernelConfig {
+    KernelConfig {
+        data_dir: home_dir.join("data"),
+        home_dir,
+        workspaces_dir: Some(workspace_root),
+        default_model: DefaultModelConfig {
+            provider: "ollama".to_string(),
+            model: "test-model".to_string(),
+            api_key_env: "OLLAMA_API_KEY".to_string(),
+            base_url: None,
+        },
+        memory: MemoryConfig {
+            sqlite_path: Some(db_path),
+            ..Default::default()
+        },
+        ..KernelConfig::default()
+    }
+}
+
 /// Manifest that uses ollama (no API key required, won't make real LLM calls).
 const TEST_MANIFEST: &str = r#"
 name = "test-agent"
@@ -227,6 +269,53 @@ async fn test_health_endpoint() {
     // Detailed fields should NOT appear in public health endpoint
     assert!(body["database"].is_null());
     assert!(body["agent_count"].is_null());
+}
+
+#[tokio::test]
+async fn test_get_agent_hydrates_shared_state_from_peer_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("shared-openfang.db");
+    let workspace_root = tmp.path().join("workspaces");
+
+    let kernel_a = OpenFangKernel::boot_with_config(shared_state_config(
+        tmp.path().join("node-a"),
+        db_path.clone(),
+        workspace_root.clone(),
+    ))
+    .expect("node A boots");
+    let kernel_b = OpenFangKernel::boot_with_config(shared_state_config(
+        tmp.path().join("node-b"),
+        db_path,
+        workspace_root,
+    ))
+    .expect("node B boots");
+
+    let mut manifest: openfang_types::agent::AgentManifest =
+        toml::from_str(TEST_MANIFEST).expect("valid test manifest");
+    manifest.name = "shared-api-agent".to_string();
+    let agent_id = kernel_a.spawn_agent(manifest).expect("node A spawns agent");
+
+    assert!(kernel_b.registry.get(agent_id).is_none());
+
+    let state_b = app_state_for_kernel(kernel_b);
+    let response = routes::get_agent(
+        axum::extract::State(state_b.clone()),
+        axum::extract::Path(agent_id.to_string()),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["id"], agent_id.to_string());
+    assert_eq!(json["name"], "shared-api-agent");
+    assert!(state_b.kernel.registry.get(agent_id).is_some());
+
+    kernel_a.shutdown();
+    state_b.kernel.shutdown();
 }
 
 #[tokio::test]
@@ -1195,7 +1284,10 @@ async fn test_commands_invalid_surface_400() {
     assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.unwrap();
     let err = body["error"].as_str().unwrap_or_default();
-    assert!(err.contains("bogus"), "error should mention the bad value: {err}");
+    assert!(
+        err.contains("bogus"),
+        "error should mention the bad value: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,7 +1342,10 @@ async fn test_schedules_delivery_targets_roundtrip() {
         .unwrap();
     assert_eq!(resp.status(), 201);
     let body: serde_json::Value = resp.json().await.unwrap();
-    let sched_id = body["id"].as_str().expect("created schedule id").to_string();
+    let sched_id = body["id"]
+        .as_str()
+        .expect("created schedule id")
+        .to_string();
     let got = body["delivery_targets"]
         .as_array()
         .expect("response must include delivery_targets");
@@ -1330,7 +1425,9 @@ async fn test_schedules_delivery_targets_update() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["status"], "updated");
     let echoed = &body["schedule"]["delivery_targets"];
-    let arr = echoed.as_array().expect("schedule.delivery_targets must be array");
+    let arr = echoed
+        .as_array()
+        .expect("schedule.delivery_targets must be array");
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["type"], "webhook");
     assert_eq!(arr[1]["type"], "local_file");
@@ -1445,10 +1542,7 @@ async fn test_schedules_delivery_log_endpoint() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 201);
-    let sched_id = resp
-        .json::<serde_json::Value>()
-        .await
-        .unwrap()["id"]
+    let sched_id = resp.json::<serde_json::Value>().await.unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
